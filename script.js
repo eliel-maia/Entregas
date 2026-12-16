@@ -165,11 +165,11 @@ function calculateDistanceInMeters(lat1, lon1, lat2, lon2) {
   return Math.sqrt(x * x + y * y) * R;
 }
 
-// Distância rápida (sem sqrt) para comparações em laços de otimização
-function fastDistSq(a, b, cosMeanLat) {
+// Distância euclidiana local em metros (rápida e precisa para distâncias curtas/médias)
+function localMeters(a, b, cosMeanLat) {
   const dy = (b.lat - a.lat) * 111320;
   const dx = (b.lng - a.lng) * 111320 * cosMeanLat;
-  return dx * dx + dy * dy;
+  return Math.hypot(dx, dy);
 }
 
 function calculateRemainingTime() {
@@ -203,75 +203,57 @@ function orderPointsFromAnchor(points, anchorPoint = null) {
   const meanLatRad = (points.reduce((s, p) => s + p.lat, 0) / points.length) * (Math.PI / 180);
   const cosMeanLat = Math.cos(meanLatRad);
 
-  let unvisited = [...points];
-  let current;
+  const center = {
+    lat: points.reduce((s, p) => s + p.lat, 0) / points.length,
+    lng: points.reduce((s, p) => s + p.lng, 0) / points.length
+  };
 
+  // 1. Varredura angular em torno do centroide para evitar misturar áreas opostas
+  const withAngle = points.map((p) => {
+    const dy = (p.lat - center.lat) * 111320;
+    const dx = (p.lng - center.lng) * 111320 * cosMeanLat;
+    const angle = Math.atan2(dy, dx); // -PI a PI
+    const radius = Math.hypot(dx, dy);
+    return { p, angle, radius };
+  });
+
+  withAngle.sort((a, b) => a.angle - b.angle || a.radius - b.radius);
+  let ordered = withAngle.map(item => item.p);
+
+  // Se houver âncora (ex.: reotimização pela localização atual), rotaciona o ciclo para começar perto dela
   if (anchorPoint && typeof anchorPoint.lat === 'number' && typeof anchorPoint.lng === 'number') {
-    let nearestIdx = 0;
-    let bestSq = Infinity;
-    for (let i = 0; i < unvisited.length; i++) {
-      const dSq = fastDistSq(anchorPoint, unvisited[i], cosMeanLat);
-      if (dSq < bestSq) {
-        bestSq = dSq;
-        nearestIdx = i;
+    let bestStart = 0;
+    let bestDist = Infinity;
+    for (let i = 0; i < ordered.length; i++) {
+      const d = localMeters(anchorPoint, ordered[i], cosMeanLat);
+      if (d < bestDist) {
+        bestDist = d;
+        bestStart = i;
       }
     }
-    current = unvisited.splice(nearestIdx, 1)[0];
-  } else {
-    // Parte de uma extremidade em relação ao centroide para construir o trajeto com menos cruzamentos
-    const center = {
-      lat: points.reduce((s, p) => s + p.lat, 0) / points.length,
-      lng: points.reduce((s, p) => s + p.lng, 0) / points.length
-    };
-    let startIdx = 0;
-    let maxSq = -1;
-    for (let i = 0; i < unvisited.length; i++) {
-      const dSq = fastDistSq(center, unvisited[i], cosMeanLat);
-      if (dSq > maxSq) {
-        maxSq = dSq;
-        startIdx = i;
-      }
-    }
-    current = unvisited.splice(startIdx, 1)[0];
+    ordered = [...ordered.slice(bestStart), ...ordered.slice(0, bestStart)];
   }
 
-  // 1. Construção inicial pura por distância (sem bônus artificial de mesma rua)
-  const ordered = [current];
-  while (unvisited.length > 0) {
-    let bestIdx = 0;
-    let bestSq = Infinity;
-
-    for (let i = 0; i < unvisited.length; i++) {
-      const dSq = fastDistSq(current, unvisited[i], cosMeanLat);
-      if (dSq < bestSq) {
-        bestSq = dSq;
-        bestIdx = i;
-      }
-    }
-    current = unvisited.splice(bestIdx, 1)[0];
-    ordered.push(current);
-  }
-
-  // 2. Refinamento 2-opt para eliminar cruzamentos e encurtar o percurso
+  // 2. Refinamento 2-opt em metros para eliminar cruzamentos sem puxar pontos isolados
   const n = ordered.length;
   if (n >= 4) {
-    const maxPasses = n > 250 ? 3 : 8;
+    const maxPasses = n > 250 ? 6 : 15;
     for (let pass = 0; pass < maxPasses; pass++) {
       let improved = false;
       for (let i = 0; i < n - 2; i++) {
         const a = ordered[i];
         const b = ordered[i + 1];
-        const abDist = fastDistSq(a, b, cosMeanLat);
+        const abDist = localMeters(a, b, cosMeanLat);
 
         for (let j = i + 2; j < n - 1; j++) {
           const c = ordered[j];
           const d = ordered[j + 1];
-          const cdDist = fastDistSq(c, d, cosMeanLat);
+          const cdDist = localMeters(c, d, cosMeanLat);
 
           const before = abDist + cdDist;
-          const after = fastDistSq(a, c, cosMeanLat) + fastDistSq(b, d, cosMeanLat);
+          const after = localMeters(a, c, cosMeanLat) + localMeters(b, d, cosMeanLat);
 
-          if (after < before - 1) {
+          if (after < before - 0.5) {
             let left = i + 1;
             let right = j;
             while (left < right) {
@@ -295,7 +277,6 @@ function orderPointsFromAnchor(points, anchorPoint = null) {
 function optimizeRouteSequential() {
   if (stopsData.length === 0) return;
 
-  // Calcula a melhor rota global independentemente do ponto onde o usuário está
   const ordered = orderPointsFromAnchor(stopsData, null);
 
   stopsData = ordered.map((stop, idx) => ({
@@ -680,7 +661,6 @@ function setDeliveryStatus(status) {
     }
   }
 
-  // Segue a ordem da rota otimizada a partir da posição atual
   let nextIndex = -1;
   let pendingCount = 0;
 
