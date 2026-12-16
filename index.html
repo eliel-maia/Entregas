@@ -36,8 +36,9 @@
     <!-- Barra de menu lateral esquerda (Ações rápidas e instalação) -->
     <div class="menu-bar-left">
       <button class="btn-icon-menu" onclick="toggleModal('paradas-modal', true)" title="Abrir lista de paradas"><i class="fa-solid fa-bars"></i></button>
-      <button class="btn-icon-menu" onclick="centerOnUserGPS()" title="Centralizar na minha localização" style="color: #e11d48;"><i class="fa-solid fa-location-crosshairs"></i></button>
+      <button class="btn-icon-menu" onclick="reoptimizeFromUserLocation()" title="Reotimizar rota a partir da minha localização" style="color: #e11d48;"><i class="fa-solid fa-wand-magic-sparkles"></i></button>
       <button class="btn-icon-menu" onclick="selectNearestStopToUser()" title="Ir para a parada mais próxima da minha localização" style="color: #3b30e2;"><i class="fa-solid fa-route"></i></button>
+
       
       <!-- Botão para Ativar/Desativar Salvamento de Localização -->
       <button id="btn-toggle-save-loc" class="btn-icon-menu loc-save-active" onclick="toggleSaveLocationMode()" title="Salvar local exato ao entregar: ATIVADO">
