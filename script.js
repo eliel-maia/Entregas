@@ -68,8 +68,12 @@ function loadDataFromStorage() {
     const savedStartTime = localStorage.getItem('delivery_route_start_time');
     const savedEndTime = localStorage.getItem('delivery_route_end_time');
     if (savedStops) {
-      stopsData = JSON.parse(savedStops);
+      stopsData = JSON.parse(savedStops).map(s => ({
+        ...s,
+        streetKey: s.streetKey || extractStreetName(s.address)
+      }));
       currentIndex = savedIndex ? parseInt(savedIndex, 10) : 0;
+      if (currentIndex >= stopsData.length) currentIndex = 0;
       if (savedStartTime) routeStartTime = parseInt(savedStartTime, 10);
       if (savedEndTime) routeEndTime = parseInt(savedEndTime, 10);
       return true;
@@ -141,6 +145,13 @@ function calculateDistanceInMeters(lat1, lon1, lat2, lon2) {
   return Math.sqrt(x * x + y * y) * R;
 }
 
+// Distância rápida (sem sqrt) para comparações em laços de otimização
+function fastDistSq(a, b, cosMeanLat) {
+  const dy = (b.lat - a.lat) * 111320;
+  const dx = (b.lng - a.lng) * 111320 * cosMeanLat;
+  return dx * dx + dy * dy;
+}
+
 function calculateRemainingTime() {
   const pendingStopsCount = stopsData.filter(s => s.status === 'pending').length;
   const totalMinutes = pendingStopsCount * 4;
@@ -167,27 +178,120 @@ function calculateTotalElapsedTime() {
 }
 
 function optimizeRouteSequential() {
-  if (stopsData.length <= 1) return;
-  let centerLat = stopsData.reduce((s, p) => s + p.lat, 0) / stopsData.length;
-  let centerLng = stopsData.reduce((s, p) => s + p.lng, 0) / stopsData.length;
-  let startIdx = 0, maxDist = -1;
-  stopsData.forEach((p, idx) => {
-    let d = calculateDistanceInMeters(p.lat, p.lng, centerLat, centerLng);
-    if (d > maxDist) { maxDist = d; startIdx = idx; }
-  });
+  if (stopsData.length === 0) return;
+
+  if (stopsData.length === 1) {
+    stopsData = stopsData.map((stop, idx) => ({
+      ...stop,
+      originalStop: String(idx + 1)
+    }));
+    currentIndex = 0;
+    userSelectedPinAfterFinish = false;
+    saveDataToStorage();
+    return;
+  }
+
+  const meanLatRad = (stopsData.reduce((s, p) => s + p.lat, 0) / stopsData.length) * (Math.PI / 180);
+  const cosMeanLat = Math.cos(meanLatRad);
+
+  let current;
   let unvisited = [...stopsData];
-  let current = unvisited.splice(startIdx, 1)[0];
-  let ordered = [current];
-  while (unvisited.length > 0) {
-    let bestIdx = 0, minCost = Infinity;
+
+  // Se houver localização GPS ativa, começa pela parada mais próxima do usuário
+  if (userLocation && Array.isArray(userLocation) && userLocation.length === 2) {
+    const gpsPoint = { lat: userLocation[1], lng: userLocation[0] };
+    let nearestIdx = 0;
+    let bestSq = Infinity;
     for (let i = 0; i < unvisited.length; i++) {
-      let dist = calculateDistanceInMeters(current.lat, current.lng, unvisited[i].lat, unvisited[i].lng);
-      if (dist < minCost) { minCost = dist; bestIdx = i; }
+      const dSq = fastDistSq(gpsPoint, unvisited[i], cosMeanLat);
+      if (dSq < bestSq) {
+        bestSq = dSq;
+        nearestIdx = i;
+      }
+    }
+    current = unvisited.splice(nearestIdx, 1)[0];
+  } else {
+    // Caso contrário, começa pelo ponto mais distante do centroide (borda da rota)
+    const center = {
+      lat: stopsData.reduce((s, p) => s + p.lat, 0) / stopsData.length,
+      lng: stopsData.reduce((s, p) => s + p.lng, 0) / stopsData.length
+    };
+    let startIdx = 0;
+    let maxSq = -1;
+    for (let i = 0; i < unvisited.length; i++) {
+      const dSq = fastDistSq(center, unvisited[i], cosMeanLat);
+      if (dSq > maxSq) {
+        maxSq = dSq;
+        startIdx = i;
+      }
+    }
+    current = unvisited.splice(startIdx, 1)[0];
+  }
+
+  // 1. Construção inicial por Vizinho Mais Próximo com bônus leve para mesma rua
+  const ordered = [current];
+  while (unvisited.length > 0) {
+    let bestIdx = 0;
+    let bestScore = Infinity;
+    const currStreet = current.streetKey || '';
+
+    for (let i = 0; i < unvisited.length; i++) {
+      const candidate = unvisited[i];
+      let dSq = fastDistSq(current, candidate, cosMeanLat);
+      if (currStreet && candidate.streetKey === currStreet) {
+        dSq *= 0.72;
+      }
+      if (dSq < bestScore) {
+        bestScore = dSq;
+        bestIdx = i;
+      }
     }
     current = unvisited.splice(bestIdx, 1)[0];
     ordered.push(current);
   }
-  stopsData = ordered;
+
+  // 2. Refinamento 2-opt para eliminar cruzamentos na sequência
+  const n = ordered.length;
+  if (n >= 4) {
+    const maxPasses = n > 250 ? 2 : 5;
+    for (let pass = 0; pass < maxPasses; pass++) {
+      let improved = false;
+      for (let i = 0; i < n - 2; i++) {
+        const a = ordered[i];
+        const b = ordered[i + 1];
+        const abDist = fastDistSq(a, b, cosMeanLat);
+
+        for (let j = i + 2; j < n - 1; j++) {
+          const c = ordered[j];
+          const d = ordered[j + 1];
+          const cdDist = fastDistSq(c, d, cosMeanLat);
+
+          const before = abDist + cdDist;
+          const after = fastDistSq(a, c, cosMeanLat) + fastDistSq(b, d, cosMeanLat);
+
+          if (after < before - 1) {
+            let left = i + 1;
+            let right = j;
+            while (left < right) {
+              const temp = ordered[left];
+              ordered[left] = ordered[right];
+              ordered[right] = temp;
+              left++;
+              right--;
+            }
+            improved = true;
+          }
+        }
+      }
+      if (!improved) break;
+    }
+  }
+
+  // Substitui a numeração dos pinos pela nova sequência otimizada
+  stopsData = ordered.map((stop, idx) => ({
+    ...stop,
+    originalStop: String(idx + 1)
+  }));
   currentIndex = 0;
   userSelectedPinAfterFinish = false;
   saveDataToStorage();
@@ -496,42 +600,52 @@ function setDeliveryStatus(status) {
     }
   }
 
-  const currentStreet = extractStreetName(currentStop.address);
-
-  let allPendingWithDist = stopsData
-    .map((s, idx) => {
-      const streetCandidate = extractStreetName(s.address);
-      const isSameStreet = (streetCandidate !== '' && currentStreet !== '') && (streetCandidate === currentStreet);
-      const distMeters = calculateDistanceInMeters(currentStop.lat, currentStop.lng, s.lat, s.lng);
-      return { stop: s, index: idx, distMeters, isSameStreet };
-    })
-    .filter(item => item.stop.status === 'pending');
+  const currentStreet = currentStop.streetKey || extractStreetName(currentStop.address);
+  const cosMeanLat = Math.cos(currentStop.lat * (Math.PI / 180));
 
   let nextIndex = -1;
+  let pendingCount = 0;
+  let bestSameStreetIdx = -1;
+  let bestSameStreetDistSq = Infinity;
+  let bestBlockIdx = -1;
+  let bestBlockDistSq = Infinity;
+  let bestAnyIdx = -1;
+  let bestAnyDistSq = Infinity;
 
-  let sameStreetNearby = allPendingWithDist.filter(item => item.isSameStreet && item.distMeters <= 300);
+  for (let idx = 0; idx < stopsData.length; idx++) {
+    const s = stopsData[idx];
+    if (s.status !== 'pending') continue;
+    pendingCount++;
 
-  if (sameStreetNearby.length > 0) {
-    sameStreetNearby.sort((a, b) => a.distMeters - b.distMeters);
-    nextIndex = sameStreetNearby[0].index;
-  } else {
-    let blockNearby = allPendingWithDist.filter(item => item.distMeters <= 250);
+    const streetCandidate = s.streetKey || '';
+    const isSameStreet = currentStreet !== '' && streetCandidate === currentStreet;
+    const dSq = fastDistSq(currentStop, s, cosMeanLat);
+    const distMeters = Math.sqrt(dSq);
 
-    if (blockNearby.length > 0) {
-      blockNearby.sort((a, b) => a.distMeters - b.distMeters);
-      nextIndex = blockNearby[0].index;
-    } else if (allPendingWithDist.length > 0) {
-      allPendingWithDist.sort((a, b) => a.distMeters - b.distMeters);
-      nextIndex = allPendingWithDist[0].index;
-    } else {
-      nextIndex = stopsData.findIndex(s => s.status === 'pending');
+    if (isSameStreet && distMeters <= 300 && dSq < bestSameStreetDistSq) {
+      bestSameStreetDistSq = dSq;
+      bestSameStreetIdx = idx;
+    }
+    if (distMeters <= 250 && dSq < bestBlockDistSq) {
+      bestBlockDistSq = dSq;
+      bestBlockIdx = idx;
+    }
+    if (dSq < bestAnyDistSq) {
+      bestAnyDistSq = dSq;
+      bestAnyIdx = idx;
     }
   }
 
-  if (allPendingWithDist.length === 0) {
-    if (!routeEndTime) {
-      routeEndTime = Date.now();
-    }
+  if (bestSameStreetIdx !== -1) {
+    nextIndex = bestSameStreetIdx;
+  } else if (bestBlockIdx !== -1) {
+    nextIndex = bestBlockIdx;
+  } else if (bestAnyIdx !== -1) {
+    nextIndex = bestAnyIdx;
+  }
+
+  if (pendingCount === 0 && !routeEndTime) {
+    routeEndTime = Date.now();
   }
 
   if (nextIndex !== -1) currentIndex = nextIndex;
@@ -630,7 +744,6 @@ function updateUI() {
   
   document.getElementById('tag-stop').innerHTML = `PARADA&nbsp;${stop.originalStop}`;
 
-  // Atualiza a cor e o texto completo dinamicamente
   const pkgCount = stop.packagesCount;
   const tagPackagesEl = document.getElementById('tag-packages');
   tagPackagesEl.className = pkgCount > 1 ? 'pkg-count-alert' : 'pkg-count-normal';
@@ -933,6 +1046,7 @@ function handleFileUpload(event) {
           }
           if (fullAddress && fullAddress.length < existing.address.length) {
             existing.address = fullAddress;
+            existing.streetKey = extractStreetName(fullAddress);
           }
           if (hasRealCoords) {
             existing.hasRealCoords = true;
@@ -942,7 +1056,8 @@ function handleFileUpload(event) {
             id: key, 
             originalStop: rawStop, 
             stopsList: [rawStop],
-            address: fullAddress || 'Endereço sem nome', 
+            address: fullAddress || 'Endereço sem nome',
+            streetKey: streetName,
             neighborhood: row['Bairro'] || '', 
             city: row['City'] || '',
             packagesCount: 1, 
