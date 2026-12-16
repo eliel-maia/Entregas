@@ -956,8 +956,8 @@ function renderList() {
     div.innerHTML = `
       <div style="display: flex; justify-content: space-between; align-items: flex-start; margin-bottom: 4px;">
         <div>
-          <div style="font-size: 13px; font-weight: 700; color: #111827; text-transform: uppercase;">${item.address} <span style="color:#4338ca;font-size:11px;">(Plan. ${getSheetStopLabel(item)})</span></div>
-          <div style="font-size: 11px; color: #6b7280;">${item.neighborhood}${item.city ? ' - ' + item.city : ''}</div>
+        <div style="font-size: 13px; font-weight: 700; color: #111827; text-transform: uppercase;">${item.address}</div>
+        <div style="font-size: 11px; color: #6b7280;">${item.neighborhood}${item.city ? ' - ' + item.city : ''}</div>
         </div>
         <div>
           ${item.status === 'delivered' ? '<i class="fa-solid fa-circle-check" style="color:#10b981; font-size:16px;"></i>' : (item.status === 'failed' ? '<i class="fa-solid fa-circle-xmark" style="color:#ef4444; font-size:16px;"></i>' : '<i class="fa-regular fa-circle" style="color:#cbd5e1; font-size:16px;"></i>')}
