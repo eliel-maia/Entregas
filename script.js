@@ -63,14 +63,21 @@ function saveDataToStorage() {
 
 function getSheetStopLabel(stop) {
   if (!stop) return '-';
-  if (stop.sheetStop) return String(stop.sheetStop);
-  if (Array.isArray(stop.stopsList) && stop.stopsList.length > 0) {
-    return stop.stopsList.join(', ');
-  }
+  // Prioriza sempre os números reais vindos da planilha (guardados em packagesList)
   if (Array.isArray(stop.packagesList) && stop.packagesList.length > 0) {
-    const nums = [...new Set(stop.packagesList.map(p => p.stopNumber).filter(Boolean))];
-    if (nums.length > 0) return nums.join(', ');
+    const nums = [...new Set(stop.packagesList.map(p => String(p.stopNumber || '').trim()).filter(Boolean))];
+    if (nums.length > 0) {
+      nums.sort((a, b) => {
+        const isPlusA = a.startsWith('+');
+        const isPlusB = b.startsWith('+');
+        if (!isPlusA && isPlusB) return -1;
+        if (isPlusA && !isPlusB) return 1;
+        return (parseInt(a.replace(/[^0-9]/g, ''), 10) || 0) - (parseInt(b.replace(/[^0-9]/g, ''), 10) || 0);
+      });
+      return nums.join(', ');
+    }
   }
+  if (stop.sheetStop) return String(stop.sheetStop);
   return String(stop.originalStop || '-');
 }
 
@@ -807,7 +814,7 @@ function updateUI() {
   document.getElementById('total-step-num').innerText = totalCount;
 
   const sheetStopText = getSheetStopLabel(stop);
-  document.getElementById('tag-stop').innerHTML = `PARADA&nbsp;${stop.originalStop}&nbsp;<span style="opacity:0.75;font-weight:700;">(PLAN.&nbsp;${sheetStopText})</span>`;
+  document.getElementById('tag-stop').innerHTML = `PARADA&nbsp;${sheetStopText}`;
 
   const pkgCount = stop.packagesCount;
   const tagPackagesEl = document.getElementById('tag-packages');
