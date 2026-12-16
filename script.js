@@ -206,6 +206,7 @@ function orderPointsFromAnchor(points, anchorPoint = null) {
   let unvisited = [...points];
   let current;
 
+  // 1. Define o ponto inicial: localização atual (se reotimizando) ou ponto mais extremo do centroide (rota inicial)
   if (anchorPoint && typeof anchorPoint.lat === 'number' && typeof anchorPoint.lng === 'number') {
     let bestIdx = 0;
     let bestDist = Infinity;
@@ -234,6 +235,7 @@ function orderPointsFromAnchor(points, anchorPoint = null) {
     current = unvisited.splice(startIdx, 1)[0];
   }
 
+  // 2. Construção por Vizinho Mais Próximo em rota aberta (sem fechar círculo)
   let ordered = [current];
   while (unvisited.length > 0) {
     let bestIdx = 0;
@@ -249,12 +251,14 @@ function orderPointsFromAnchor(points, anchorPoint = null) {
     ordered.push(current);
   }
 
+  // 3. Refinamento 2-opt em rota aberta + realocação de pontos deslocados
   const n = ordered.length;
   if (n >= 4) {
     const maxPasses = n > 250 ? 6 : 15;
     for (let pass = 0; pass < maxPasses; pass++) {
       let improved = false;
 
+      // 3a. Desfaz cruzamentos (2-opt em caminho aberto)
       for (let i = 0; i < n - 2; i++) {
         const a = ordered[i];
         const b = ordered[i + 1];
@@ -283,6 +287,7 @@ function orderPointsFromAnchor(points, anchorPoint = null) {
         }
       }
 
+      // 3b. Realoca pontos isolados ("fora de ordem") para a posição onde reduzem mais o trajeto
       for (let idx = 0; idx < ordered.length; idx++) {
         const node = ordered[idx];
 
@@ -542,6 +547,7 @@ function centerOnUserGPS() {
   }
 }
 
+// Botão de busca rápida: procura parada pendente na mesma rua até 200m, ou a mais próxima no geral
 function selectNearestStopToUser() {
   if (stopsData.length === 0) return;
 
@@ -950,7 +956,7 @@ function renderList() {
     div.innerHTML = `
       <div style="display: flex; justify-content: space-between; align-items: flex-start; margin-bottom: 4px;">
         <div>
-          <div style="font-size: 13px; font-weight: 700; color: #111827; text-transform: uppercase;">${item.address}</div>
+          <div style="font-size: 13px; font-weight: 700; color: #111827; text-transform: uppercase;">${item.address} <span style="color:#4338ca;font-size:11px;">(Plan. ${getSheetStopLabel(item)})</span></div>
           <div style="font-size: 11px; color: #6b7280;">${item.neighborhood}${item.city ? ' - ' + item.city : ''}</div>
         </div>
         <div>
