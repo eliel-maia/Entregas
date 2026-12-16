@@ -1,0 +1,144 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Entregas</title>
+  
+  <!-- ==========================================================================
+     1. CONFIGURAÇÕES DE PWA E META TAGS
+     ========================================================================== -->
+  <link rel="manifest" href="./manifest.json">
+  <meta name="theme-color" content="#f3f4f6">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="Entregas">
+  
+  <!-- Ícone exclusivo para dispositivos Apple / iPhone -->
+  <link rel="apple-touch-icon" href="./icone.png">
+
+  <!-- ==========================================================================
+     2. BIBLIOTECAS EXTERNAS (Estilos)
+     ========================================================================== -->
+  <link rel="stylesheet" href="https://unpkg.com/maplibre-gl@3.6.2/dist/maplibre-gl.css" />
+  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css" />
+  
+  <!-- Folha de estilos personalizada do aplicativo -->
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+
+  <!-- ==========================================================================
+     3. CONTAINER PRINCIPAL DO APLICATIVO
+     ========================================================================== -->
+  <div id="app-container">
+    
+    <!-- Barra de menu lateral esquerda (Ações rápidas e instalação) -->
+    <div class="menu-bar-left">
+      <button class="btn-icon-menu" onclick="toggleModal('paradas-modal', true)" title="Abrir lista de paradas"><i class="fa-solid fa-bars"></i></button>
+      <button class="btn-icon-menu" onclick="centerOnUserGPS()" title="Centralizar na minha localização" style="color: #e11d48;"><i class="fa-solid fa-location-crosshairs"></i></button>
+      <button class="btn-icon-menu" onclick="selectNearestStopToUser()" title="Ir para a parada mais próxima da minha localização" style="color: #3b30e2;"><i class="fa-solid fa-route"></i></button>
+      
+      <!-- Botão para Ativar/Desativar Salvamento de Localização -->
+      <button id="btn-toggle-save-loc" class="btn-icon-menu loc-save-active" onclick="toggleSaveLocationMode()" title="Salvar local exato ao entregar: ATIVADO">
+        <i class="fa-solid fa-location-dot"></i>
+      </button>
+
+      <button id="btn-install" class="btn-install-badge" style="display:none;" onclick="triggerInstall()">
+        <i class="fa-solid fa-download"></i> Instalar
+      </button>
+    </div>
+
+    <!-- Barra superior direita (Estatísticas de tempo e entregas) -->
+    <div class="top-bar-right">
+      <div class="stats-card">
+        <div class="stat-item"><span class="stat-label">RESTANTE</span><span class="stat-value" id="time-val">0m</span></div>
+        <div class="stat-divider"></div>
+        <div class="stat-item"><span class="stat-label">ENTREGAS</span><span class="stat-value"><span id="delivered-pkgs">0</span>/<span id="total-pkgs">0</span></span></div>
+      </div>
+    </div>
+
+    <!-- Elemento do mapa (MapLibre GL) -->
+    <div id="map"></div>
+
+    <!-- Painel inferior deslizante (Bottom Sheet com controles de entrega) -->
+    <div class="bottom-sheet">
+      <div class="sheet-handle"></div>
+      
+      <!-- Linha de indicadores e tags da parada ativa -->
+      <div class="tags-row" id="tags-row" style="display: none !important;">
+        <div class="step-counter-indicator" id="tag-step">
+          <span class="step-counter-dot"></span>
+          <span id="step-counter-text"><span id="current-step-num">1</span>/<span id="total-step-num">1</span></span>
+        </div>
+
+        <div class="tags-right-group">
+          <span class="tag-blue" id="tag-stop">PARADA&nbsp;<span id="current-stop-num">1</span></span>
+          <button class="tag-packages-btn" onclick="openPackagesModal()">
+            <span id="tag-packages" class="pkg-count-normal">1 PACOTE(S)</span>
+            <i class="fa-solid fa-chevron-right chevron-icon" style="font-size:9px;"></i>
+          </button>
+        </div>
+      </div>
+
+      <!-- Informações textuais do endereço atual -->
+      <div class="address-title" id="address-title">AGUARDANDO PLANILHA</div>
+      <div class="address-subtitle" id="address-subtitle">Abra o menu e carregue o arquivo</div>
+      
+      <!-- Linha de botões de ação (Waze, Falha, Entregue) -->
+      <div class="actions-row" id="actions-container"></div>
+    </div>
+
+    <!-- ==========================================================================
+       4. MODAIS DO APLICATIVO
+       ========================================================================== -->
+       
+    <!-- Modal: Lista de Paradas e Upload de Planilhas -->
+    <div id="paradas-modal" class="modal">
+      <div class="modal-header">
+        <h3>Lista de Paradas</h3>
+        <button class="btn-close-modal" onclick="toggleModal('paradas-modal', false)"><i class="fa-solid fa-xmark"></i></button>
+      </div>
+      <div class="modal-body">
+        <!-- Cabeçalho Fixo (Sticky Header) -->
+        <div class="modal-sticky-header">
+          <label for="excel-upload" class="upload-btn" style="margin-bottom: 8px;">
+            <i class="fa-solid fa-file-excel"></i> CARREGAR PLANILHA
+          </label>
+          <input type="file" id="excel-upload" accept=".xlsx, .xls, .csv" style="display: none;" onclick="this.value=null;" onchange="handleFileUpload(event)">
+          
+          <div style="display: flex; gap: 8px;">
+            <button id="btn-exportar" onclick="exportarBackup()" class="upload-btn" style="flex: 1; margin: 0; background: #0ea5e9;" disabled><i class="fa-solid fa-download"></i> exportar</button>
+            <label for="import-backup-file" class="upload-btn" style="flex: 1; margin: 0; cursor: pointer; text-align: center; background: #8b5cf6;"><i class="fa-solid fa-upload"></i> importar</label>
+            <input type="file" id="import-backup-file" accept=".json,application/json,text/plain,*/*" style="display:none;" onchange="importarBackup(event)">
+          </div>
+        </div>
+
+        <!-- Lista de Paradas que rola por baixo do menu fixo -->
+        <div id="stops-list" class="stops-list-container"></div>
+      </div>
+    </div>
+
+    <!-- Modal: Detalhes dos Pacotes da Parada Selecionada -->
+    <div id="pacotes-modal" class="modal">
+      <div class="modal-header">
+        <h3>Pacotes da Parada</h3>
+        <button class="btn-close-modal" onclick="toggleModal('pacotes-modal', false)"><i class="fa-solid fa-xmark"></i></button>
+      </div>
+      <div class="modal-body">
+        <div id="packages-list"></div>
+      </div>
+    </div>
+
+  </div>
+
+  <!-- ==========================================================================
+     5. SCRIPTS E BIBLIOTECAS EXTERNAS
+     ========================================================================== -->
+  <script src="https://unpkg.com/maplibre-gl@3.6.2/dist/maplibre-gl.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
+
+  <!-- Script principal com a lógica de execução -->
+  <script src="script.js"></script>
+</body>
+</html>
