@@ -61,6 +61,19 @@ function saveDataToStorage() {
   }
 }
 
+function getSheetStopLabel(stop) {
+  if (!stop) return '-';
+  if (stop.sheetStop) return String(stop.sheetStop);
+  if (Array.isArray(stop.stopsList) && stop.stopsList.length > 0) {
+    return stop.stopsList.join(', ');
+  }
+  if (Array.isArray(stop.packagesList) && stop.packagesList.length > 0) {
+    const nums = [...new Set(stop.packagesList.map(p => p.stopNumber).filter(Boolean))];
+    if (nums.length > 0) return nums.join(', ');
+  }
+  return String(stop.originalStop || '-');
+}
+
 function loadDataFromStorage() {
   try {
     const savedStops = localStorage.getItem('delivery_stops_data');
@@ -70,7 +83,8 @@ function loadDataFromStorage() {
     if (savedStops) {
       stopsData = JSON.parse(savedStops).map(s => ({
         ...s,
-        streetKey: s.streetKey || extractStreetName(s.address)
+        streetKey: s.streetKey || extractStreetName(s.address),
+        sheetStop: s.sheetStop || getSheetStopLabel(s)
       }));
       currentIndex = savedIndex ? parseInt(savedIndex, 10) : 0;
       if (currentIndex >= stopsData.length) currentIndex = 0;
@@ -177,33 +191,20 @@ function calculateTotalElapsedTime() {
   return parts.join(' ');
 }
 
-function optimizeRouteSequential() {
-  if (stopsData.length === 0) return;
+function orderPointsFromAnchor(points, anchorPoint) {
+  if (points.length <= 1) return [...points];
 
-  if (stopsData.length === 1) {
-    stopsData = stopsData.map((stop, idx) => ({
-      ...stop,
-      originalStop: String(idx + 1)
-    }));
-    currentIndex = 0;
-    userSelectedPinAfterFinish = false;
-    saveDataToStorage();
-    return;
-  }
-
-  const meanLatRad = (stopsData.reduce((s, p) => s + p.lat, 0) / stopsData.length) * (Math.PI / 180);
+  const meanLatRad = (points.reduce((s, p) => s + p.lat, 0) / points.length) * (Math.PI / 180);
   const cosMeanLat = Math.cos(meanLatRad);
 
+  let unvisited = [...points];
   let current;
-  let unvisited = [...stopsData];
 
-  // Se houver localização GPS ativa, começa pela parada mais próxima do usuário
-  if (userLocation && Array.isArray(userLocation) && userLocation.length === 2) {
-    const gpsPoint = { lat: userLocation[1], lng: userLocation[0] };
+  if (anchorPoint && typeof anchorPoint.lat === 'number' && typeof anchorPoint.lng === 'number') {
     let nearestIdx = 0;
     let bestSq = Infinity;
     for (let i = 0; i < unvisited.length; i++) {
-      const dSq = fastDistSq(gpsPoint, unvisited[i], cosMeanLat);
+      const dSq = fastDistSq(anchorPoint, unvisited[i], cosMeanLat);
       if (dSq < bestSq) {
         bestSq = dSq;
         nearestIdx = i;
@@ -211,10 +212,9 @@ function optimizeRouteSequential() {
     }
     current = unvisited.splice(nearestIdx, 1)[0];
   } else {
-    // Caso contrário, começa pelo ponto mais distante do centroide (borda da rota)
     const center = {
-      lat: stopsData.reduce((s, p) => s + p.lat, 0) / stopsData.length,
-      lng: stopsData.reduce((s, p) => s + p.lng, 0) / stopsData.length
+      lat: points.reduce((s, p) => s + p.lat, 0) / points.length,
+      lng: points.reduce((s, p) => s + p.lng, 0) / points.length
     };
     let startIdx = 0;
     let maxSq = -1;
@@ -228,7 +228,6 @@ function optimizeRouteSequential() {
     current = unvisited.splice(startIdx, 1)[0];
   }
 
-  // 1. Construção inicial por Vizinho Mais Próximo com bônus leve para mesma rua
   const ordered = [current];
   while (unvisited.length > 0) {
     let bestIdx = 0;
@@ -250,7 +249,6 @@ function optimizeRouteSequential() {
     ordered.push(current);
   }
 
-  // 2. Refinamento 2-opt para eliminar cruzamentos na sequência
   const n = ordered.length;
   if (n >= 4) {
     const maxPasses = n > 250 ? 2 : 5;
@@ -287,14 +285,81 @@ function optimizeRouteSequential() {
     }
   }
 
-  // Substitui a numeração dos pinos pela nova sequência otimizada
+  return ordered;
+}
+
+function optimizeRouteSequential() {
+  if (stopsData.length === 0) return;
+
+  const anchor = (userLocation && Array.isArray(userLocation) && userLocation.length === 2)
+    ? { lat: userLocation[1], lng: userLocation[0] }
+    : null;
+
+  const ordered = orderPointsFromAnchor(stopsData, anchor);
+
   stopsData = ordered.map((stop, idx) => ({
     ...stop,
+    sheetStop: stop.sheetStop || getSheetStopLabel(stop),
     originalStop: String(idx + 1)
   }));
   currentIndex = 0;
   userSelectedPinAfterFinish = false;
   saveDataToStorage();
+}
+
+function reoptimizeFromUserLocation() {
+  if (stopsData.length === 0) {
+    alert("Carregue uma planilha antes de reotimizar a rota.");
+    return;
+  }
+
+  const runReoptimization = (uLng, uLat) => {
+    userLocation = [uLng, uLat];
+    const anchor = { lat: uLat, lng: uLng };
+
+    const finishedStops = stopsData.filter(s => s.status !== 'pending');
+    const pendingStops = stopsData.filter(s => s.status === 'pending');
+
+    if (pendingStops.length === 0) {
+      alert("Não há paradas pendentes para reotimizar.");
+      return;
+    }
+
+    const optimizedPending = orderPointsFromAnchor(pendingStops, anchor);
+    const merged = [...finishedStops, ...optimizedPending];
+
+    stopsData = merged.map((stop, idx) => ({
+      ...stop,
+      sheetStop: stop.sheetStop || getSheetStopLabel(stop),
+      originalStop: String(idx + 1)
+    }));
+
+    currentIndex = finishedStops.length;
+    userSelectedPinAfterFinish = false;
+    saveDataToStorage();
+    renderStops(false);
+
+    const nextStop = stopsData[currentIndex];
+    if (nextStop && !isNaN(nextStop.lat) && map && isMapCanvasHealthy()) {
+      map.flyTo({ center: [nextStop.lng, nextStop.lat], zoom: 16.6 });
+    }
+  };
+
+  if (userLocation && Array.isArray(userLocation) && userLocation.length === 2) {
+    runReoptimization(userLocation[0], userLocation[1]);
+  } else if ('geolocation' in navigator) {
+    navigator.geolocation.getCurrentPosition(
+      (position) => {
+        runReoptimization(position.coords.longitude, position.coords.latitude);
+      },
+      () => {
+        alert("Não foi possível obter sua localização atual para reotimizar a rota. Verifique se o GPS está ativado.");
+      },
+      { enableHighAccuracy: true, timeout: 10000 }
+    );
+  } else {
+    alert("Geolocalização não suportada neste dispositivo.");
+  }
 }
 
 /* ==========================================================================
@@ -570,7 +635,6 @@ function setDeliveryStatus(status) {
   const currentStop = stopsData[currentIndex];
   currentStop.status = status;
 
-  // Só salva a localização exata se o status for 'delivered' E o botão estiver ativado
   if (status === 'delivered' && currentStop.address && saveLocationOnDelivery) {
     try {
       let savedLocations = JSON.parse(localStorage.getItem('delivery_learned_locations') || '{}');
@@ -741,8 +805,9 @@ function updateUI() {
 
   document.getElementById('current-step-num').innerText = currentStepDisplay;
   document.getElementById('total-step-num').innerText = totalCount;
-  
-  document.getElementById('tag-stop').innerHTML = `PARADA&nbsp;${stop.originalStop}`;
+
+  const sheetStopText = getSheetStopLabel(stop);
+  document.getElementById('tag-stop').innerHTML = `PARADA&nbsp;${stop.originalStop}&nbsp;<span style="opacity:0.75;font-weight:700;">(PLAN.&nbsp;${sheetStopText})</span>`;
 
   const pkgCount = stop.packagesCount;
   const tagPackagesEl = document.getElementById('tag-packages');
@@ -860,7 +925,7 @@ function renderList() {
     div.innerHTML = `
       <div style="display: flex; justify-content: space-between; align-items: flex-start; margin-bottom: 4px;">
         <div>
-          <div style="font-size: 13px; font-weight: 700; color: #111827; text-transform: uppercase;">${item.address}</div>
+          <div style="font-size: 13px; font-weight: 700; color: #111827; text-transform: uppercase;">${item.address} <span style="color:#4338ca;font-size:11px;">(Plan. ${getSheetStopLabel(item)})</span></div>
           <div style="font-size: 11px; color: #6b7280;">${item.neighborhood}${item.city ? ' - ' + item.city : ''}</div>
         </div>
         <div>
@@ -1042,6 +1107,7 @@ function handleFileUpload(event) {
               const numB = parseInt(String(b).replace(/[^0-9]/g, '')) || 0;
               return numA - numB;
             });
+            existing.sheetStop = existing.stopsList.join(', ');
             existing.originalStop = existing.stopsList[0];
           }
           if (fullAddress && fullAddress.length < existing.address.length) {
@@ -1054,7 +1120,8 @@ function handleFileUpload(event) {
         } else {
           stopsMap.set(key, {
             id: key, 
-            originalStop: rawStop, 
+            originalStop: rawStop,
+            sheetStop: rawStop,
             stopsList: [rawStop],
             address: fullAddress || 'Endereço sem nome',
             streetKey: streetName,
