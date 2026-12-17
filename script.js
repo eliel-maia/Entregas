@@ -197,6 +197,14 @@ function calculateTotalElapsedTime() {
   return parts.join(' ');
 }
 
+function calcRouteLength(route, cosMeanLat) {
+  let total = 0;
+  for (let i = 0; i < route.length - 1; i++) {
+    total += localMeters(route[i], route[i + 1], cosMeanLat);
+  }
+  return total;
+}
+
 function orderPointsFromAnchor(points, anchorPoint = null) {
   if (points.length <= 1) return [...points];
 
@@ -206,7 +214,6 @@ function orderPointsFromAnchor(points, anchorPoint = null) {
   let unvisited = [...points];
   let current;
 
-  // 1. Define o ponto inicial: localização atual (se reotimizando) ou ponto mais extremo do centroide (rota inicial)
   if (anchorPoint && typeof anchorPoint.lat === 'number' && typeof anchorPoint.lng === 'number') {
     let bestIdx = 0;
     let bestDist = Infinity;
@@ -224,18 +231,17 @@ function orderPointsFromAnchor(points, anchorPoint = null) {
       lng: points.reduce((s, p) => s + p.lng, 0) / points.length
     };
     let startIdx = 0;
-    let maxDist = -1;
+    let minDist = Infinity;
     for (let i = 0; i < unvisited.length; i++) {
       const d = localMeters(center, unvisited[i], cosMeanLat);
-      if (d > maxDist) {
-        maxDist = d;
+      if (d < minDist) {
+        minDist = d;
         startIdx = i;
       }
     }
     current = unvisited.splice(startIdx, 1)[0];
   }
 
-  // 2. Construção por Vizinho Mais Próximo em rota aberta (sem fechar círculo)
   let ordered = [current];
   while (unvisited.length > 0) {
     let bestIdx = 0;
@@ -251,14 +257,12 @@ function orderPointsFromAnchor(points, anchorPoint = null) {
     ordered.push(current);
   }
 
-  // 3. Refinamento 2-opt em rota aberta + realocação de pontos deslocados
   const n = ordered.length;
   if (n >= 4) {
-    const maxPasses = n > 250 ? 6 : 15;
+    const maxPasses = n > 250 ? 10 : 25;
     for (let pass = 0; pass < maxPasses; pass++) {
       let improved = false;
 
-      // 3a. Desfaz cruzamentos (2-opt em caminho aberto)
       for (let i = 0; i < n - 2; i++) {
         const a = ordered[i];
         const b = ordered[i + 1];
@@ -272,7 +276,7 @@ function orderPointsFromAnchor(points, anchorPoint = null) {
           const before = abDist + cdDist;
           const after = localMeters(a, c, cosMeanLat) + localMeters(b, d, cosMeanLat);
 
-          if (after < before - 0.5) {
+          if (after < before - 0.1) {
             let left = i + 1;
             let right = j;
             while (left < right) {
@@ -287,10 +291,8 @@ function orderPointsFromAnchor(points, anchorPoint = null) {
         }
       }
 
-      // 3b. Realoca pontos isolados ("fora de ordem") para a posição onde reduzem mais o trajeto
       for (let idx = 0; idx < ordered.length; idx++) {
         const node = ordered[idx];
-
         const prevBefore = idx > 0 ? localMeters(ordered[idx - 1], node, cosMeanLat) : 0;
         const nextBefore = idx < ordered.length - 1 ? localMeters(node, ordered[idx + 1], cosMeanLat) : 0;
         const bridgeBefore = (idx > 0 && idx < ordered.length - 1)
@@ -298,7 +300,7 @@ function orderPointsFromAnchor(points, anchorPoint = null) {
           : 0;
         const removalSaving = (prevBefore + nextBefore) - bridgeBefore;
 
-        if (removalSaving <= 1) continue;
+        if (removalSaving <= 0.1) continue;
 
         const withoutNode = [...ordered.slice(0, idx), ...ordered.slice(idx + 1)];
         let bestPos = -1;
@@ -324,11 +326,57 @@ function orderPointsFromAnchor(points, anchorPoint = null) {
           }
         }
 
-        if (bestPos !== -1 && removalSaving - bestInsertionCost > 1) {
+        if (bestPos !== -1 && removalSaving - bestInsertionCost > 0.1) {
           withoutNode.splice(bestPos, 0, node);
           ordered = withoutNode;
           improved = true;
           break;
+        }
+      }
+
+      if (!improved && ordered.length >= 5) {
+        for (let idx = 0; idx < ordered.length - 1; idx++) {
+          const n1 = ordered[idx];
+          const n2 = ordered[idx + 1];
+          const prevBefore = idx > 0 ? localMeters(ordered[idx - 1], n1, cosMeanLat) : 0;
+          const nextBefore = idx < ordered.length - 2 ? localMeters(n2, ordered[idx + 2], cosMeanLat) : 0;
+          const bridgeBefore = (idx > 0 && idx < ordered.length - 2)
+            ? localMeters(ordered[idx - 1], ordered[idx + 2], cosMeanLat)
+            : 0;
+          const removalSaving = (prevBefore + nextBefore) - bridgeBefore;
+
+          if (removalSaving <= 0.5) continue;
+
+          const withoutPair = [...ordered.slice(0, idx), ...ordered.slice(idx + 2)];
+          let bestPos = -1;
+          let bestInsertionCost = Infinity;
+
+          for (let pos = 0; pos <= withoutPair.length; pos++) {
+            let cost = 0;
+            if (pos === 0) {
+              cost = localMeters(n2, withoutPair[0], cosMeanLat);
+            } else if (pos === withoutPair.length) {
+              cost = localMeters(withoutPair[withoutPair.length - 1], n1, cosMeanLat);
+            } else {
+              const leftN = withoutPair[pos - 1];
+              const rightN = withoutPair[pos];
+              cost = localMeters(leftN, n1, cosMeanLat)
+                   + localMeters(n2, rightN, cosMeanLat)
+                   - localMeters(leftN, rightN, cosMeanLat);
+            }
+
+            if (cost < bestInsertionCost) {
+              bestInsertionCost = cost;
+              bestPos = pos;
+            }
+          }
+
+          if (bestPos !== -1 && removalSaving - bestInsertionCost > 0.5) {
+            withoutPair.splice(bestPos, 0, n1, n2);
+            ordered = withoutPair;
+            improved = true;
+            break;
+          }
         }
       }
 
@@ -547,29 +595,22 @@ function centerOnUserGPS() {
   }
 }
 
-// Botão de busca rápida: procura parada pendente na mesma rua até 200m, ou a mais próxima no geral
 function selectNearestStopToUser() {
   if (stopsData.length === 0) return;
 
   const processSelection = (uLng, uLat) => {
-    const refStop = stopsData[currentIndex];
-    const refStreet = refStop ? (refStop.streetKey || extractStreetName(refStop.address)) : '';
-
-    let bestSameStreet200Idx = -1;
-    let minSameStreet200Dist = Infinity;
     let bestAnyIdx = -1;
     let minAnyDist = Infinity;
 
     stopsData.forEach((stop, index) => {
-      if (stop.status === 'pending' && typeof stop.lat === 'number' && typeof stop.lng === 'number' && !isNaN(stop.lat)) {
+      if (
+        stop.status === 'pending' &&
+        typeof stop.lat === 'number' &&
+        typeof stop.lng === 'number' &&
+        !isNaN(stop.lat) &&
+        !isNaN(stop.lng)
+      ) {
         const dist = calculateDistanceInMeters(uLat, uLng, stop.lat, stop.lng);
-        const candStreet = stop.streetKey || extractStreetName(stop.address);
-
-        if (refStreet && candStreet === refStreet && dist <= 200 && dist < minSameStreet200Dist) {
-          minSameStreet200Dist = dist;
-          bestSameStreet200Idx = index;
-        }
-
         if (dist < minAnyDist) {
           minAnyDist = dist;
           bestAnyIdx = index;
@@ -577,16 +618,14 @@ function selectNearestStopToUser() {
       }
     });
 
-    if (bestSameStreet200Idx !== -1) {
-      selectStop(bestSameStreet200Idx);
-    } else if (bestAnyIdx !== -1) {
+    if (bestAnyIdx !== -1) {
       selectStop(bestAnyIdx);
     } else {
       alert("Nenhuma parada pendente foi encontrada.");
     }
   };
 
-  if (userLocation) {
+  if (userLocation && Array.isArray(userLocation) && userLocation.length === 2) {
     processSelection(userLocation[0], userLocation[1]);
   } else if ('geolocation' in navigator) {
     navigator.geolocation.getCurrentPosition(
@@ -597,7 +636,7 @@ function selectNearestStopToUser() {
       () => {
         alert("Não foi possível obter sua localização atual para identificar a parada mais próxima.");
       },
-      { enableHighAccuracy: true }
+      { enableHighAccuracy: true, timeout: 10000 }
     );
   } else {
     alert("Geolocalização não suportada neste dispositivo.");
