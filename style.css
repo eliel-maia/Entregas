@@ -230,19 +230,6 @@ button.upload-btn.disabled {
   width: 0; height: 0; border-left: 5px solid transparent; border-right: 5px solid transparent; border-top: 6px solid #5046e5;
 }
 
-/* Pequeno indicador da sequência otimizada no canto superior esquerdo do pino */
-.seq-badge {
-  position: absolute; top: -7px; left: -8px;
-  background: #0f172a; color: #ffffff;
-  font-size: 9px; font-weight: 800; line-height: 1;
-  min-width: 16px; height: 16px; padding: 0 3px;
-  border-radius: 999px;
-  display: flex; align-items: center; justify-content: center;
-  border: 1.5px solid #ffffff;
-  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.35);
-  z-index: 3;
-}
-
 /* Balão contendo o número de pacotes na parada */
 .pkg-badge {
   position: absolute; top: -4px; right: -10px; width: 16px; height: 16px; border-radius: 50%;

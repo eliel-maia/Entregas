@@ -696,21 +696,13 @@ function renderStops(fitMapBounds = false) {
 
       const badgeHtml = item.packagesCount > 1 ? `<div class="pkg-badge">${item.packagesCount}</div>` : '';
       
-      // Número original da parada da planilha (pega o primeiro número caso haja mais de um)
-      const sheetStopLabel = getSheetStopLabel(item);
-      const pinStopNumber = sheetStopLabel !== '-' ? sheetStopLabel.split(',')[0].trim() : (index + 1);
-
-      // Pequeno indicador da sequência otimizada
-      const seqBadgeHtml = `<div class="seq-badge">${index + 1}</div>`;
-      
       const el = document.createElement('div');
       el.className = 'custom-pin-container';
       el.innerHTML = `
         <div class="custom-pin-wrapper">
           ${validateBadge}
           <div class="custom-pin ${isActive ? 'active' : ''} ${statusClass}">
-            ${seqBadgeHtml}
-            ${pinStopNumber}
+            ${item.originalStop || (index+1)}
             ${badgeHtml}
           </div>
         </div>
