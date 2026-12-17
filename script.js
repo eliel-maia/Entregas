@@ -197,52 +197,39 @@ function calculateTotalElapsedTime() {
   return parts.join(' ');
 }
 
-function calcRouteLength(route, cosMeanLat) {
-  let total = 0;
-  for (let i = 0; i < route.length - 1; i++) {
-    total += localMeters(route[i], route[i + 1], cosMeanLat);
-  }
-  return total;
-}
-
-function orderPointsFromAnchor(points, anchorPoint = null) {
+function buildNearestNeighborPath(points, anchorPoint, cosMeanLat) {
   if (points.length <= 1) return [...points];
 
-  const meanLatRad = (points.reduce((s, p) => s + p.lat, 0) / points.length) * (Math.PI / 180);
-  const cosMeanLat = Math.cos(meanLatRad);
-
   let unvisited = [...points];
-  let current;
+  let startIdx = 0;
 
   if (anchorPoint && typeof anchorPoint.lat === 'number' && typeof anchorPoint.lng === 'number') {
-    let bestIdx = 0;
     let bestDist = Infinity;
     for (let i = 0; i < unvisited.length; i++) {
       const d = localMeters(anchorPoint, unvisited[i], cosMeanLat);
       if (d < bestDist) {
         bestDist = d;
-        bestIdx = i;
+        startIdx = i;
       }
     }
-    current = unvisited.splice(bestIdx, 1)[0];
   } else {
     const center = {
       lat: points.reduce((s, p) => s + p.lat, 0) / points.length,
       lng: points.reduce((s, p) => s + p.lng, 0) / points.length
     };
-    let startIdx = 0;
-    let minDist = Infinity;
+    let maxDist = -1;
     for (let i = 0; i < unvisited.length; i++) {
       const d = localMeters(center, unvisited[i], cosMeanLat);
-      if (d < minDist) {
-        minDist = d;
+      if (d > maxDist) {
+        maxDist = d;
         startIdx = i;
       }
     }
-    current = unvisited.splice(startIdx, 1)[0];
   }
 
-  let ordered = [current];
+  let current = unvisited.splice(startIdx, 1)[0];
+  const path = [current];
+
   while (unvisited.length > 0) {
     let bestIdx = 0;
     let bestDist = Infinity;
@@ -254,7 +241,87 @@ function orderPointsFromAnchor(points, anchorPoint = null) {
       }
     }
     current = unvisited.splice(bestIdx, 1)[0];
-    ordered.push(current);
+    path.push(current);
+  }
+
+  return path;
+}
+
+function orderPointsFromAnchor(points, anchorPoint = null) {
+  if (points.length <= 1) return [...points];
+
+  const meanLatRad = (points.reduce((s, p) => s + p.lat, 0) / points.length) * (Math.PI / 180);
+  const cosMeanLat = Math.cos(meanLatRad);
+
+  const k = points.length >= 24 ? Math.max(4, Math.min(14, Math.round(points.length / 10))) : 1;
+  let ordered = [];
+
+  if (k === 1) {
+    ordered = buildNearestNeighborPath(points, anchorPoint, cosMeanLat);
+  } else {
+    const centroids = [];
+    const sortedByLat = [...points].sort((a, b) => a.lat - b.lat || a.lng - b.lng);
+    for (let i = 0; i < k; i++) {
+      const idx = Math.floor((i * (sortedByLat.length - 1)) / Math.max(1, k - 1));
+      centroids.push({ lat: sortedByLat[idx].lat, lng: sortedByLat[idx].lng });
+    }
+
+    let assignments = new Array(points.length).fill(0);
+    for (let iter = 0; iter < 12; iter++) {
+      let changed = false;
+      for (let i = 0; i < points.length; i++) {
+        let bestC = 0;
+        let bestD = Infinity;
+        for (let c = 0; c < k; c++) {
+          const d = localMeters(points[i], centroids[c], cosMeanLat);
+          if (d < bestD) {
+            bestD = d;
+            bestC = c;
+          }
+        }
+        if (assignments[i] !== bestC) {
+          assignments[i] = bestC;
+          changed = true;
+        }
+      }
+      if (!changed) break;
+
+      const sumLat = new Array(k).fill(0);
+      const sumLng = new Array(k).fill(0);
+      const count = new Array(k).fill(0);
+      for (let i = 0; i < points.length; i++) {
+        const c = assignments[i];
+        sumLat[c] += points[i].lat;
+        sumLng[c] += points[i].lng;
+        count[c] += 1;
+      }
+      for (let c = 0; c < k; c++) {
+        if (count[c] > 0) {
+          centroids[c] = { lat: sumLat[c] / count[c], lng: sumLng[c] / count[c] };
+        }
+      }
+    }
+
+    const clusters = [];
+    for (let c = 0; c < k; c++) {
+      const items = points.filter((_, idx) => assignments[idx] === c);
+      if (items.length > 0) {
+        clusters.push({
+          items,
+          lat: centroids[c].lat,
+          lng: centroids[c].lng
+        });
+      }
+    }
+
+    const orderedClusters = buildNearestNeighborPath(clusters, anchorPoint, cosMeanLat);
+
+    let prevEnd = anchorPoint || null;
+    for (const cluster of orderedClusters) {
+      const path = buildNearestNeighborPath(cluster.items, prevEnd, cosMeanLat);
+      ordered.push(...path);
+      prevEnd = path[path.length - 1];
+    }
   }
 
   const n = ordered.length;
@@ -331,52 +398,6 @@ function orderPointsFromAnchor(points, anchorPoint = null) {
           ordered = withoutNode;
           improved = true;
           break;
-        }
-      }
-
-      if (!improved && ordered.length >= 5) {
-        for (let idx = 0; idx < ordered.length - 1; idx++) {
-          const n1 = ordered[idx];
-          const n2 = ordered[idx + 1];
-          const prevBefore = idx > 0 ? localMeters(ordered[idx - 1], n1, cosMeanLat) : 0;
-          const nextBefore = idx < ordered.length - 2 ? localMeters(n2, ordered[idx + 2], cosMeanLat) : 0;
-          const bridgeBefore = (idx > 0 && idx < ordered.length - 2)
-            ? localMeters(ordered[idx - 1], ordered[idx + 2], cosMeanLat)
-            : 0;
-          const removalSaving = (prevBefore + nextBefore) - bridgeBefore;
-
-          if (removalSaving <= 0.5) continue;
-
-          const withoutPair = [...ordered.slice(0, idx), ...ordered.slice(idx + 2)];
-          let bestPos = -1;
-          let bestInsertionCost = Infinity;
-
-          for (let pos = 0; pos <= withoutPair.length; pos++) {
-            let cost = 0;
-            if (pos === 0) {
-              cost = localMeters(n2, withoutPair[0], cosMeanLat);
-            } else if (pos === withoutPair.length) {
-              cost = localMeters(withoutPair[withoutPair.length - 1], n1, cosMeanLat);
-            } else {
-              const leftN = withoutPair[pos - 1];
-              const rightN = withoutPair[pos];
-              cost = localMeters(leftN, n1, cosMeanLat)
-                   + localMeters(n2, rightN, cosMeanLat)
-                   - localMeters(leftN, rightN, cosMeanLat);
-            }
-
-            if (cost < bestInsertionCost) {
-              bestInsertionCost = cost;
-              bestPos = pos;
-            }
-          }
-
-          if (bestPos !== -1 && removalSaving - bestInsertionCost > 0.5) {
-            withoutPair.splice(bestPos, 0, n1, n2);
-            ordered = withoutPair;
-            improved = true;
-            break;
-          }
         }
       }
 
