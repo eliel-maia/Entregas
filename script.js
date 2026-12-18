@@ -211,62 +211,116 @@ function orderPointsFromAnchor(points, anchorPoint = null) {
   const meanLatRad = (points.reduce((s, p) => s + p.lat, 0) / points.length) * (Math.PI / 180);
   const cosMeanLat = Math.cos(meanLatRad);
 
-  let unvisited = [...points];
-  let current;
-
-  // 1. Ponto inicial: localização atual (se reotimizando) ou ponto mais próximo do centroide (evita começar numa ponta isolada)
-  if (anchorPoint && typeof anchorPoint.lat === 'number' && typeof anchorPoint.lng === 'number') {
-    let bestIdx = 0;
-    let bestDist = Infinity;
-    for (let i = 0; i < unvisited.length; i++) {
-      const d = localMeters(anchorPoint, unvisited[i], cosMeanLat);
-      if (d < bestDist) {
-        bestDist = d;
-        bestIdx = i;
-      }
-    }
-    current = unvisited.splice(bestIdx, 1)[0];
-  } else {
-    const center = {
-      lat: points.reduce((s, p) => s + p.lat, 0) / points.length,
-      lng: points.reduce((s, p) => s + p.lng, 0) / points.length
-    };
-    let startIdx = 0;
-    let minDist = Infinity;
-    for (let i = 0; i < unvisited.length; i++) {
-      const d = localMeters(center, unvisited[i], cosMeanLat);
-      if (d < minDist) {
-        minDist = d;
-        startIdx = i;
-      }
-    }
-    current = unvisited.splice(startIdx, 1)[0];
+  // Calcula extensão aproximada em metros nos eixos X (Leste-Oeste) e Y (Norte-Sul)
+  let minLat = Infinity, maxLat = -Infinity, minLng = Infinity, maxLng = -Infinity;
+  for (const p of points) {
+    if (p.lat < minLat) minLat = p.lat;
+    if (p.lat > maxLat) maxLat = p.lat;
+    if (p.lng < minLng) minLng = p.lng;
+    if (p.lng > maxLng) maxLng = p.lng;
   }
 
-  // 2. Construção por Vizinho Mais Próximo em rota aberta
-  let ordered = [current];
-  while (unvisited.length > 0) {
-    let bestIdx = 0;
-    let bestDist = Infinity;
-    for (let i = 0; i < unvisited.length; i++) {
-      const d = localMeters(current, unvisited[i], cosMeanLat);
-      if (d < bestDist) {
-        bestDist = d;
-        bestIdx = i;
-      }
-    }
-    current = unvisited.splice(bestIdx, 1)[0];
-    ordered.push(current);
+  const spanX = (maxLng - minLng) * 111320 * cosMeanLat;
+  const spanY = (maxLat - minLat) * 111320;
+
+  // Se o eixo horizontal (X) é mais extenso que o vertical (Y), fatia em faixas verticais (colunas de ~300m)
+  // para caminhar/avançar no sentido vertical sem atravessar quadras longas repetidamente.
+  // Caso contrário, fatia em faixas horizontais (linhas de ~300m).
+  const sliceAlongX = spanX >= spanY;
+  const bandWidthMeters = 300;
+
+  const getCoordAlongSlice = (p) =>
+    sliceAlongX ? (p.lng - minLng) * 111320 * cosMeanLat : (p.lat - minLat) * 111320;
+
+  const getCoordAlongWalk = (p) =>
+    sliceAlongX ? p.lat : p.lng;
+
+  // 1. Agrupa os pontos em blocos/faixas de ~300m
+  const bandsMap = new Map();
+  for (const p of points) {
+    const pos = Math.max(0, getCoordAlongSlice(p));
+    const bandIdx = Math.floor(pos / bandWidthMeters);
+    if (!bandsMap.has(bandIdx)) bandsMap.set(bandIdx, []);
+    bandsMap.get(bandIdx).push(p);
   }
 
-  // 3. Refinamento iterativo: 2-opt + realocação de nós isolados e pares vizinhos
+  let bandKeys = Array.from(bandsMap.keys()).sort((a, b) => a - b);
+
+  // Se houver âncora (ex.: localização atual) e a última faixa estiver mais perto, inverte a ordem das faixas
+  if (anchorPoint && typeof anchorPoint.lat === 'number' && typeof anchorPoint.lng === 'number' && bandKeys.length > 1) {
+    const firstBandPts = bandsMap.get(bandKeys[0]);
+    const lastBandPts = bandsMap.get(bandKeys[bandKeys.length - 1]);
+    const distFirst = Math.min(...firstBandPts.map(pt => localMeters(anchorPoint, pt, cosMeanLat)));
+    const distLast = Math.min(...lastBandPts.map(pt => localMeters(anchorPoint, pt, cosMeanLat)));
+    if (distLast < distFirst) {
+      bandKeys.reverse();
+    }
+  }
+
+  // 2. Percorre faixa por faixa em serpentina (alternando sentido ao mudar de faixa)
+  let ordered = [];
+  let reverseDirection = false;
+
+  for (let b = 0; b < bandKeys.length; b++) {
+    const key = bandKeys[b];
+    const bandPoints = [...bandsMap.get(key)];
+
+    if (b === 0 && anchorPoint && typeof anchorPoint.lat === 'number' && typeof anchorPoint.lng === 'number') {
+      let current = bandPoints.reduce((best, pt) =>
+        localMeters(anchorPoint, pt, cosMeanLat) < localMeters(anchorPoint, best, cosMeanLat) ? pt : best
+      );
+      const remaining = bandPoints.filter(pt => pt !== current);
+      const seq = [current];
+      while (remaining.length > 0) {
+        remaining.sort((a, c) => localMeters(current, a, cosMeanLat) - localMeters(current, c, cosMeanLat));
+        current = remaining.shift();
+        seq.push(current);
+      }
+      ordered.push(...seq);
+      const lastPt = seq[seq.length - 1];
+      reverseDirection = getCoordAlongWalk(lastPt) > ((minLat + maxLat) / 2);
+      continue;
+    }
+
+    bandPoints.sort((a, c) => {
+      const va = getCoordAlongWalk(a);
+      const vc = getCoordAlongWalk(c);
+      return reverseDirection ? vc - va : va - vc;
+    });
+
+    const refinedBand = [];
+    const pool = [...bandPoints];
+    let cur = pool.shift();
+    refinedBand.push(cur);
+
+    while (pool.length > 0) {
+      let bestIdx = 0;
+      let bestScore = Infinity;
+      for (let i = 0; i < pool.length; i++) {
+        const d = localMeters(cur, pool[i], cosMeanLat);
+        const dirDiff = getCoordAlongWalk(pool[i]) - getCoordAlongWalk(cur);
+        const dirPenalty = reverseDirection ? (dirDiff > 0 ? 45 : 0) : (dirDiff < 0 ? 45 : 0);
+        const score = d + dirPenalty;
+        if (score < bestScore) {
+          bestScore = score;
+          bestIdx = i;
+        }
+      }
+      cur = pool.splice(bestIdx, 1)[0];
+      refinedBand.push(cur);
+    }
+
+    ordered.push(...refinedBand);
+    reverseDirection = !reverseDirection;
+  }
+
+  // 3. Polimento 2-opt conservador (apenas ganhos claros sem quebrar a estrutura em blocos)
   const n = ordered.length;
   if (n >= 4) {
-    const maxPasses = n > 250 ? 10 : 25;
+    const maxPasses = n > 250 ? 6 : 12;
     for (let pass = 0; pass < maxPasses; pass++) {
       let improved = false;
 
-      // 3a. Desfaz cruzamentos (2-opt em caminho aberto)
       for (let i = 0; i < n - 2; i++) {
         const a = ordered[i];
         const b = ordered[i + 1];
@@ -280,7 +334,7 @@ function orderPointsFromAnchor(points, anchorPoint = null) {
           const before = abDist + cdDist;
           const after = localMeters(a, c, cosMeanLat) + localMeters(b, d, cosMeanLat);
 
-          if (after < before - 0.1) {
+          if (after < before - 1.5) {
             let left = i + 1;
             let right = j;
             while (left < right) {
@@ -291,97 +345,6 @@ function orderPointsFromAnchor(points, anchorPoint = null) {
               right--;
             }
             improved = true;
-          }
-        }
-      }
-
-      // 3b. Realoca pontos isolados ("fora de ordem") para o melhor encaixe da rota
-      for (let idx = 0; idx < ordered.length; idx++) {
-        const node = ordered[idx];
-        const prevBefore = idx > 0 ? localMeters(ordered[idx - 1], node, cosMeanLat) : 0;
-        const nextBefore = idx < ordered.length - 1 ? localMeters(node, ordered[idx + 1], cosMeanLat) : 0;
-        const bridgeBefore = (idx > 0 && idx < ordered.length - 1)
-          ? localMeters(ordered[idx - 1], ordered[idx + 1], cosMeanLat)
-          : 0;
-        const removalSaving = (prevBefore + nextBefore) - bridgeBefore;
-
-        if (removalSaving <= 0.1) continue;
-
-        const withoutNode = [...ordered.slice(0, idx), ...ordered.slice(idx + 1)];
-        let bestPos = -1;
-        let bestInsertionCost = Infinity;
-
-        for (let pos = 0; pos <= withoutNode.length; pos++) {
-          let cost = 0;
-          if (pos === 0) {
-            cost = localMeters(node, withoutNode[0], cosMeanLat);
-          } else if (pos === withoutNode.length) {
-            cost = localMeters(withoutNode[withoutNode.length - 1], node, cosMeanLat);
-          } else {
-            const leftN = withoutNode[pos - 1];
-            const rightN = withoutNode[pos];
-            cost = localMeters(leftN, node, cosMeanLat)
-                 + localMeters(node, rightN, cosMeanLat)
-                 - localMeters(leftN, rightN, cosMeanLat);
-          }
-
-          if (cost < bestInsertionCost) {
-            bestInsertionCost = cost;
-            bestPos = pos;
-          }
-        }
-
-        if (bestPos !== -1 && removalSaving - bestInsertionCost > 0.1) {
-          withoutNode.splice(bestPos, 0, node);
-          ordered = withoutNode;
-          improved = true;
-          break;
-        }
-      }
-
-      // 3c. Realoca pares consecutivos deslocados (evita "saltos" de 2 pontos vizinhos)
-      if (!improved && ordered.length >= 5) {
-        for (let idx = 0; idx < ordered.length - 1; idx++) {
-          const n1 = ordered[idx];
-          const n2 = ordered[idx + 1];
-          const prevBefore = idx > 0 ? localMeters(ordered[idx - 1], n1, cosMeanLat) : 0;
-          const nextBefore = idx < ordered.length - 2 ? localMeters(n2, ordered[idx + 2], cosMeanLat) : 0;
-          const bridgeBefore = (idx > 0 && idx < ordered.length - 2)
-            ? localMeters(ordered[idx - 1], ordered[idx + 2], cosMeanLat)
-            : 0;
-          const removalSaving = (prevBefore + nextBefore) - bridgeBefore;
-
-          if (removalSaving <= 0.5) continue;
-
-          const withoutPair = [...ordered.slice(0, idx), ...ordered.slice(idx + 2)];
-          let bestPos = -1;
-          let bestInsertionCost = Infinity;
-
-          for (let pos = 0; pos <= withoutPair.length; pos++) {
-            let cost = 0;
-            if (pos === 0) {
-              cost = localMeters(n2, withoutPair[0], cosMeanLat);
-            } else if (pos === withoutPair.length) {
-              cost = localMeters(withoutPair[withoutPair.length - 1], n1, cosMeanLat);
-            } else {
-              const leftN = withoutPair[pos - 1];
-              const rightN = withoutPair[pos];
-              cost = localMeters(leftN, n1, cosMeanLat)
-                   + localMeters(n2, rightN, cosMeanLat)
-                   - localMeters(leftN, rightN, cosMeanLat);
-            }
-
-            if (cost < bestInsertionCost) {
-              bestInsertionCost = cost;
-              bestPos = pos;
-            }
-          }
-
-          if (bestPos !== -1 && removalSaving - bestInsertionCost > 0.5) {
-            withoutPair.splice(bestPos, 0, n1, n2);
-            ordered = withoutPair;
-            improved = true;
-            break;
           }
         }
       }
